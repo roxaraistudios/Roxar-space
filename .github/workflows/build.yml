@@ -1,0 +1,80 @@
+name: Build RoxarSpace APK
+on: { workflow_dispatch: {}, push: { branches: [main] } }
+# contents: write serve UNA volta per committare il keystore cifrato
+# generato in CI (signing/roxar-release.keystore). La password non sta
+# mai nel repo: solo nel Secret ROXAR_KEYSTORE_PASSWORD.
+permissions: { contents: write }
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Unzip RoxarSpace sources (uploaded as zip from phone)
+        run: |
+          test -f RoxarSpace-CI.zip
+          unzip -o RoxarSpace-CI.zip
+          test -f app/src/main/java/com/roxar/space/MainActivity.java
+          test -f gradle/libs.versions.toml
+      - name: Clone NewBlackbox (pinned, Apache-2.0)
+        run: |
+          mkdir -p engine
+          git clone https://github.com/ALEX5402/NewBlackbox.git engine/NewBlackbox
+          git -C engine/NewBlackbox checkout 89b5983
+          grep -qi "Apache License" engine/NewBlackbox/LICENSE
+          git -C engine/NewBlackbox rev-parse HEAD
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: '21' }
+      - name: Firma persistente (keystore una volta, password da Secret)
+        env:
+          ROXAR_KEYSTORE_PASSWORD: ${{ secrets.ROXAR_KEYSTORE_PASSWORD }}
+          ROXAR_KEYSTORE_BASE64: ${{ secrets.ROXAR_KEYSTORE_BASE64 }}
+        run: |
+          set -euo pipefail
+          mkdir -p signing
+          KS=signing/roxar-release.keystore
+          if [ -z "${ROXAR_KEYSTORE_PASSWORD:-}" ]; then
+            echo "::error::Manca il Secret ROXAR_KEYSTORE_PASSWORD. Repo > Settings > Secrets and variables > Actions > New repository secret. Inventa una password lunga, salvala offline: senza, niente aggiornamenti firmati."
+            exit 1
+          fi
+          if [ -f "$KS" ]; then
+            echo "Keystore persistente gia' nel repo: riuso, stessa firma."
+          elif [ -n "${ROXAR_KEYSTORE_BASE64:-}" ]; then
+            echo "$ROXAR_KEYSTORE_BASE64" | base64 -d > "$KS"
+            echo "Keystore ripristinato dal Secret ROXAR_KEYSTORE_BASE64."
+          else
+            keytool -genkeypair -v \
+              -keystore "$KS" -storetype PKCS12 \
+              -alias roxar -keyalg RSA -keysize 2048 -validity 10950 \
+              -storepass "$ROXAR_KEYSTORE_PASSWORD" \
+              -keypass "$ROXAR_KEYSTORE_PASSWORD" \
+              -dname "CN=Roxar AI Studios, O=Roxas and Vera, C=IT"
+            git config user.name "roxarspace-ci"
+            git config user.email "ci@roxar.space"
+            git add "$KS"
+            git commit -m "[skip ci] RoxarSpace signing keystore (encrypted, password in Secrets)"
+            git push origin HEAD:main
+            echo "Keystore generato e committato cifrato: da ora stessa firma per sempre."
+          fi
+          keytool -list -keystore "$KS" -storepass "$ROXAR_KEYSTORE_PASSWORD" -alias roxar >/dev/null
+          echo "ROXAR_KEYSTORE_FILE=$PWD/$KS" >> "$GITHUB_ENV"
+      - name: Android SDK + NDK
+        run: |
+          yes | "$ANDROID_SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
+          "$ANDROID_SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" "platforms;android-35" "build-tools;35.0.0" "ndk;29.0.13846066"
+      - uses: gradle/actions/setup-gradle@v4
+        with: { gradle-version: '8.14.5' }
+      - name: Build APK arm64 (firma persistente)
+        env:
+          ROXAR_KEYSTORE_PASSWORD: ${{ secrets.ROXAR_KEYSTORE_PASSWORD }}
+          ROXAR_KEY_ALIAS: roxar
+        run: gradle :app:assembleDebug --stacktrace
+      - name: Collect APK + checksum + impronta firma
+        run: |
+          mkdir -p out
+          cp app/build/outputs/apk/debug/*.apk out/RoxarSpace-v0.4.6-arm64.apk
+          sha256sum out/RoxarSpace-v0.4.6-arm64.apk | tee out/SHA256.txt
+          "$ANDROID_SDK_ROOT/build-tools/35.0.0/apksigner" verify --print-certs \
+            out/RoxarSpace-v0.4.6-arm64.apk | tee out/SIGNING.txt
+          grep -i "SHA-256 digest" out/SIGNING.txt || true
+      - uses: actions/upload-artifact@v4
+        with: { name: RoxarSpace-APK, path: out/ }
